@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { Box, Circle, Cone, Cylinder, Download, Layers, Move, Rotate3D, Scaling, Settings2, Sphere, Trash2 } from 'lucide-react';
+import { Box, Circle, Cone, Cylinder, Download, Layers, Move, Rotate3D, Scaling, Settings2, Sphere, Trash2, X, PlugZap, RefreshCw, ShieldCheck } from 'lucide-react';
 
 const primitiveTypes = {
   Cube: () => new THREE.BoxGeometry(1, 1, 1),
@@ -9,6 +9,18 @@ const primitiveTypes = {
   Cone: () => new THREE.ConeGeometry(0.65, 1.2, 32),
   Torus: () => new THREE.TorusGeometry(0.55, 0.2, 16, 48)
 };
+
+async function readMcpResponse(response) {
+  const body = await response.text();
+  if (!response.ok) throw new Error(`HTTP ${response.status}: ${body.slice(0, 220) || response.statusText}`);
+  if (!body.trim()) return null;
+  if (body.includes('event:') || body.includes('data:')) {
+    const data = body.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).filter(Boolean);
+    const payload = data.find(line => line !== '[DONE]');
+    return payload ? JSON.parse(payload) : null;
+  }
+  return JSON.parse(body);
+}
 
 export default function App() {
   const mountRef = useRef(null);
@@ -20,6 +32,15 @@ export default function App() {
   const [tool, setTool] = useState('move');
   const [panel, setPanel] = useState('create');
   const [status, setStatus] = useState('Ready');
+  const [showMcp, setShowMcp] = useState(false);
+  const [mcpUrl, setMcpUrl] = useState('https://web.rustudio.org/__mcp/9004484a333cc8ef');
+  const [mcpReference, setMcpReference] = useState('47ffe5e900136693068759d5354a8a74');
+  const [bearer, setBearer] = useState('');
+  const [mcpState, setMcpState] = useState('disconnected');
+  const [mcpMessage, setMcpMessage] = useState('Enter your bearer token to connect.');
+  const [mcpTools, setMcpTools] = useState([]);
+  const [connecting, setConnecting] = useState(false);
+  const mcpSessionRef = useRef(null);
 
   useEffect(() => {
     const host = mountRef.current;
@@ -35,7 +56,6 @@ export default function App() {
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(host.clientWidth, host.clientHeight);
-    renderer.shadowMap.enabled = true;
     host.appendChild(renderer.domElement);
 
     scene.add(new THREE.HemisphereLight(0xffffff, 0x34394a, 2));
@@ -48,10 +68,7 @@ export default function App() {
     grid.position.y = -0.75;
     scene.add(grid);
 
-    const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(200, 200),
-      new THREE.ShadowMaterial({ opacity: 0.18 })
-    );
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.ShadowMaterial({ opacity: 0.18 }));
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -0.76;
     floor.receiveShadow = true;
@@ -169,6 +186,70 @@ export default function App() {
     setStatus('Scene exported');
   };
 
+  const connectRustudio = async () => {
+    if (!mcpUrl.trim() || !bearer.trim()) {
+      setMcpState('error');
+      setMcpMessage('MCP endpoint and bearer token are both required.');
+      return;
+    }
+    setConnecting(true);
+    setMcpState('connecting');
+    setMcpMessage('Starting MCP handshake…');
+    setMcpTools([]);
+    mcpSessionRef.current = null;
+    const endpoint = mcpUrl.trim();
+    const headers = {
+      'Authorization': 'Bearer ' + bearer.trim(),
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/event-stream'
+    };
+    const post = async (payload, protocolVersion) => {
+      const requestHeaders = { ...headers };
+      if (mcpSessionRef.current) requestHeaders['Mcp-Session-Id'] = mcpSessionRef.current;
+      if (protocolVersion) requestHeaders['MCP-Protocol-Version'] = protocolVersion;
+      const response = await fetch(endpoint, { method: 'POST', headers: requestHeaders, body: JSON.stringify(payload) });
+      const session = response.headers.get('Mcp-Session-Id');
+      if (session) mcpSessionRef.current = session;
+      return readMcpResponse(response);
+    };
+    try {
+      const initialized = await post({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'Blender Mobile', version: '0.1.1' }
+        }
+      });
+      if (initialized?.error) throw new Error(initialized.error.message || 'MCP initialization failed.');
+      const protocol = initialized?.result?.protocolVersion || '2025-03-26';
+      await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, protocol);
+      const listed = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, protocol);
+      if (listed?.error) throw new Error(listed.error.message || 'Could not retrieve MCP tools.');
+      const available = listed?.result?.tools || [];
+      setMcpTools(available.map(item => ({ name: item.name, description: item.description || '' })));
+      setMcpState('connected');
+      setMcpMessage(`Connected. ${available.length} tools discovered from Rustudio.`);
+      setStatus('Rustudio MCP connected');
+    } catch (error) {
+      setMcpState('error');
+      setMcpMessage(error?.message || 'Connection failed. Check the endpoint, token, and server CORS settings.');
+      mcpSessionRef.current = null;
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const disconnectRustudio = () => {
+    setBearer('');
+    setMcpTools([]);
+    setMcpState('disconnected');
+    setMcpMessage('Disconnected. The bearer token was cleared from this session.');
+    mcpSessionRef.current = null;
+  };
+
   const selected = objectsRef.current.find((item) => item.id === selectedId);
 
   return (
@@ -176,6 +257,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand-mark">B<span>·</span></div>
         <div className="brand-copy"><strong>BLENDER MOBILE</strong><small>3D WORKSPACE · PREVIEW</small></div>
+        <button className={mcpState === 'connected' ? 'icon-button mcp-connected' : 'icon-button'} onClick={() => setShowMcp(true)} aria-label="Rustudio MCP connection"><PlugZap size={19}/></button>
         <button className="icon-button" onClick={exportScene} aria-label="Export scene"><Download size={19} /></button>
       </header>
 
@@ -224,7 +306,33 @@ export default function App() {
         </div>}
       </section>
 
-      <footer className="statusbar"><span>{status}</span><span>BLENDER MOBILE · 0.1.0</span></footer>
+      <footer className="statusbar"><span>{status}</span><span>BLENDER MOBILE · 0.1.1</span></footer>
+
+      {showMcp && <div className="modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setShowMcp(false); }}>
+        <section className="mcp-modal" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+          <div className="mcp-modal-head">
+            <div><div className="mcp-kicker">EXTERNAL TOOL BRIDGE</div><h2 id="mcp-title">Rustudio MCP</h2></div>
+            <button className="icon-button" onClick={() => setShowMcp(false)} aria-label="Close"><X size={18}/></button>
+          </div>
+          <p className="mcp-explainer">Connect Blender Mobile to Rustudio. The endpoint identifies the MCP server; the bearer token authenticates and authorizes requests.</p>
+          <label className="mcp-label">MCP endpoint</label>
+          <input className="mcp-input" value={mcpUrl} onChange={(event) => setMcpUrl(event.target.value)} autoCapitalize="none" spellCheck="false"/>
+          <label className="mcp-label">MCP reference ID <span>· identifier only</span></label>
+          <input className="mcp-input" value={mcpReference} onChange={(event) => setMcpReference(event.target.value)} autoCapitalize="none" spellCheck="false"/>
+          <label className="mcp-label">Bearer token <span>· keep private</span></label>
+          <input className="mcp-input" type="password" value={bearer} onChange={(event) => setBearer(event.target.value)} placeholder="Paste your Rustudio bearer token" autoCapitalize="none" autoComplete="off" spellCheck="false"/>
+          <div className={`mcp-status ${mcpState}`}>
+            {mcpState === 'connected' ? <ShieldCheck size={16}/> : mcpState === 'connecting' ? <RefreshCw size={16} className="spin"/> : <PlugZap size={16}/>}
+            <span>{mcpMessage}</span>
+          </div>
+          {mcpTools.length > 0 && <div className="mcp-tool-list"><strong>Available Rustudio tools</strong>{mcpTools.map(item => <div className="mcp-tool" key={item.name}><code>{item.name}</code>{item.description && <small>{item.description}</small>}</div>)}</div>}
+          <div className="mcp-actions">
+            {mcpState === 'connected' && <button className="mcp-disconnect" onClick={disconnectRustudio}>Disconnect</button>}
+            <button className="mcp-connect" onClick={connectRustudio} disabled={connecting}>{connecting ? 'Connecting…' : mcpState === 'connected' ? 'Reconnect' : 'Connect to Rustudio'}</button>
+          </div>
+          <p className="mcp-security">Token handling: held in app memory only; it is not saved to GitHub or browser storage. Closing or refreshing the app clears it.</p>
+        </section>
+      </div>}
     </main>
   );
 }
