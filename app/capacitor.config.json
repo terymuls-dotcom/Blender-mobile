@@ -1,0 +1,8 @@
+{
+  "appId": "com.terymuls.blendermobile",
+  "appName": "Blender Mobile",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}
